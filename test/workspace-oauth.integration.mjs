@@ -65,7 +65,7 @@ try {
   const owner = await account('owner'), second = await account('second'), employee = await account('employee'), racer = await account('racer');
   const first = await company(owner), other = await company(second);
   await check('email registration and invitation persist explicit consents without requiring marketing', async () => {
-    const email = `consent.${tag}@example.test`, password = 'Integration9Aa1';
+    const email = `consent.${tag}@example.test`, password = randomBytes(24).toString('base64url') + 'Aa1';
     await call('/auth/check-email', { body: { email } });
     const input = { email, password, code: '111111' };
     for (const choice of [undefined, { ...consents, offer: false }, { ...consents, personalData: false }, { ...consents, version: 'old' }]) {
