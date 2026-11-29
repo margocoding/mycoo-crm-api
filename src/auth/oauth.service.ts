@@ -7,6 +7,7 @@ import { AuthService } from './auth.service.js';
 import { BillingService } from '../billing/billing.service.js';
 import { PartnerService } from '../partners/partner.service.js';
 import type { OAuthExchangeDto, OAuthStartDto } from './oauth.dto.js';
+import { consentRecord } from './consent.js';
 
 type Provider = 'yandex' | 'vk';
 type Flow = OAuthStartDto & { provider: Provider; providerVerifier: string; returnTo: string };
@@ -124,6 +125,8 @@ export class OAuthService {
       throw new BadRequestException('Вход начат в другой вкладке или ссылка устарела. Начните заново.');
     if (!await this.redis.setNxEx(ticketKey + ':lock', 30)) throw new ConflictException('Вход уже обрабатывается.');
     try {
+      if (!dto.consents) return { requiresConsent: true as const };
+      const consents = consentRecord(dto.consents, flow.provider);
       const identity = await this.prisma.oAuthIdentity.findUnique({ where: { provider_subject: { provider: flow.provider, subject: flow.subject } }, include: { user: true } });
       let user = identity?.user;
       if (!user) {
@@ -142,12 +145,13 @@ export class OAuthService {
             await this.partners.attachReferral(tx, account.id, flow.partnerCode);
           }
           await tx.oAuthIdentity.create({ data: { provider: flow.provider, subject: flow.subject, userId: account.id } });
+          await tx.authConsent.create({ data: { userId: account.id, ...consents } });
           return account;
         }).catch(error => {
           if (error?.code === 'P2002') throw new ConflictException('Этот аккаунт уже связан со способом входа. Начните вход заново.');
           throw error;
         });
-      }
+      } else await this.prisma.authConsent.create({ data: { userId: user.id, ...consents } });
       const result = await this.auth.buildAuthRdo(user);
       if (!await this.redis.takeJson(ticketKey)) throw new BadRequestException('Ссылка уже использована.');
       return { ...result, returnTo: flow.returnTo };

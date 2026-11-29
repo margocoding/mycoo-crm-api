@@ -8,6 +8,7 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 import { DepartmentRole, WorkspaceRole } from '../../generated/prisma/enums.js';
 import { AuthService } from '../auth/auth.service.js';
+import { consentRecord, type ConsentChoiceDto } from '../auth/consent.js';
 import { MailService } from '../mail/mail.service.js';
 import { RedisService } from '../redis/redis.service.js';
 import type { DepartmentDto, InvitationDto } from './dto/team.dto.js';
@@ -355,9 +356,10 @@ export class TeamService {
     };
   }
 
-  async accept(token: string, password?: string, authenticatedUserId?: string) {
+  async accept(token: string, password?: string, authenticatedUserId?: string, consents?: ConsentChoiceDto) {
     const initial = await this.activeInvitation(this.prisma, token);
     const existing = await this.prisma.user.findUnique({ where: { email: initial.email } });
+    const consent = !existing || consents ? consentRecord(consents, 'invitation') : null;
     const attemptKey = 'team:password:' + this.tokenHash(initial.email);
     if (existing && !authenticatedUserId && await this.redis.countAttempt(attemptKey, 900) > 5)
       throw new HttpException('Слишком много попыток. Повторите через 15 минут.', 429);
@@ -379,6 +381,7 @@ export class TeamService {
       const member = current ?? await tx.user.create({
         data: { email: invitation.email, name: invitation.name, passwordHash: passwordHash! },
       });
+      if (consent) await tx.authConsent.create({ data: { userId: member.id, ...consent } });
       await lockMembership(tx, member.id);
       await assertSingleWorkspace(tx, member.id, workspaceId);
       if (await tx.departmentMember.findUnique({

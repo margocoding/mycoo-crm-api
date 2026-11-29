@@ -7,7 +7,7 @@ import { GIGACHAT_RATES, LIMITS, RUB, usageMonth, zeroUsage, type UsageAmount, t
 
 type Tx = Prisma.TransactionClient;
 const held = ['RESERVED', 'UNKNOWN', 'CONFIRMED'];
-const labels: Record<string, string> = { aiBudget: 'AI-бюджет', inputTokens: 'Входные токены', outputTokens: 'Выходные токены', audioSeconds: 'Распознавание речи', users: 'Пользователи', tasks: 'Незавершённые задачи', storageBytes: 'Хранилище' };
+const labels: Record<string, string> = { aiBudget: 'IQ points', inputTokens: 'Входные токены', outputTokens: 'Выходные токены', audioSeconds: 'Распознавание речи', users: 'Пользователи', tasks: 'Незавершённые задачи', storageBytes: 'Хранилище' };
 
 @Injectable()
 export class UsageService {
@@ -100,8 +100,8 @@ export class UsageService {
     const recipients = new Set([workspace.ownerId, ...admins.map(a => a.userId)]);
     await tx.notification.createMany({ data: [...recipients].map(recipientId => ({
       recipientId, workspaceId: entry.workspaceId, kind: 'AI_BUDGET' as const,
-      message: level === 100 ? 'AI-бюджет компании исчерпан. Новые AI-запросы приостановлены до обновления бюджета.'
-        : `Использовано ${level}% AI-бюджета компании. ${level === 90 ? 'Бюджет скоро закончится.' : 'Проверьте расход в дашборде.'}`,
+      message: level === 100 ? 'IQ points компании исчерпаны. Новые AI-запросы приостановлены до обновления лимита.'
+        : `Использовано ${level}% IQ points компании. ${level === 90 ? 'Баллы скоро закончатся.' : 'Проверьте расход в дашборде.'}`,
     })) });
     await tx.usageWindow.update({ where: { id: entry.windowId }, data: { warningLevel: level, warningBudgetRub: current.limits.budgetRub } });
   }

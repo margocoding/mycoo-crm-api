@@ -29,6 +29,7 @@ import { User } from "../../generated/prisma/client.js";
 import { VerifyCodeDto } from "./dto/verify-code.dto.js";
 import { BillingService } from '../billing/billing.service.js';
 import { PartnerService } from '../partners/partner.service.js';
+import { consentRecord } from './consent.js';
 
 @Injectable()
 export class AuthService {
@@ -99,6 +100,7 @@ export class AuthService {
   }
 
   async register(dto: RegisterUserDto): Promise<AuthRdo> {
+    const consents = consentRecord(dto.consents, 'email');
     const email = this.normalizeEmail(dto.email);
 
     await this.verifyConfirmationCode(email, dto.code, "register");
@@ -117,7 +119,7 @@ export class AuthService {
     const passwordHash = await this.hashPassword(dto.password);
 
     const user = await this.prisma.$transaction(async tx => {
-      const created = await tx.user.create({ data: { email, passwordHash } });
+      const created = await tx.user.create({ data: { email, passwordHash, consents: { create: consents } } });
       await this.billing.creditReferral(tx, created.id, dto.referralCode);
       await this.partners.attachReferral(tx, created.id, dto.partnerCode);
       return created;
@@ -175,8 +177,8 @@ export class AuthService {
       );
     }
 
+    if (dto.consents) await this.prisma.authConsent.create({ data: { userId: user.id, ...consentRecord(dto.consents, 'email') } });
     await this.redis.delete(AUTH_REDIS_KEYS.code(email));
-
     this.logger.log(`User logged in: ${maskEmail(email)}`);
 
     return this.buildAuthRdo(user);

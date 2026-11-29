@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { CONSENT_VERSION } from './consent.js';
 import { AuthService } from './auth.service.js';
 import type { PrismaService } from '../../prisma/prisma.service.js';
 import type { RedisService } from '../redis/redis.service.js';
@@ -58,8 +59,21 @@ function setup() {
 }
 afterEach(() => vi.restoreAllMocks());
 const email = 'test@example.test';
+const consents = { version: CONSENT_VERSION, personalData: true, offer: true, marketing: false };
 
 describe('Email confirmation before password', () => {
+  it('requires consent before creating an account and preserves an unchecked marketing choice', async () => {
+    const { service, prisma } = setup();
+    await service.checkEmail({ email });
+    for (const choice of [undefined, { ...consents, personalData: false }, { ...consents, offer: false }, { ...consents, version: 'old' }]) {
+      await expect(service.register({ email, code: '111111', password: 'TestPassword1', consents: choice } as any)).rejects.toThrow('Подтвердите согласие');
+    }
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    await service.register({ email, code: '111111', password: 'TestPassword1', consents });
+    expect(prisma.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ consents: { create: {
+      documentVersion: CONSENT_VERSION, personalData: true, offer: true, marketing: false, source: 'email', createdAt: expect.any(Date),
+    } } }) }));
+  });
   it('rejects a wrong code before creating a user', async () => {
     const { service, prisma } = setup();
     await service.checkEmail({ email });
@@ -75,10 +89,10 @@ describe('Email confirmation before password', () => {
       service.verifyCode({ email, code: '111111' }),
     ).resolves.toEqual({ success: true });
     await expect(
-      service.register({ email, code: '000000', password: 'TestPassword1' }),
+      service.register({ consents, email, code: '000000', password: 'TestPassword1' }),
     ).rejects.toThrow();
     const result = await service.register({
-      email,
+      consents, email,
       code: '111111',
       password: 'TestPassword1',
     });
@@ -137,7 +151,7 @@ describe('Email confirmation before password', () => {
   it('also limits wrong passwords after a valid code', async () => {
     const { service } = setup();
     await service.checkEmail({ email });
-    await service.register({ email, code: '111111', password: 'CorrectPassword1' });
+    await service.register({ consents, email, code: '111111', password: 'CorrectPassword1' });
     await service.checkEmail({ email });
     for (let i = 0; i < 4; i++)
       await expect(service.login({ email, code: '111111', password: 'WrongPassword1' })).rejects.toThrow('Неверный email, пароль или код');

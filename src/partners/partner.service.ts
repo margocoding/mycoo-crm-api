@@ -75,7 +75,7 @@ export class PartnerService {
     const rows = await this.prisma.partnerLedgerEntry.findMany({ where: { partnerId: partner.id, ...pageAfter(after) },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 21, include: { payment: { select: { externalId: true } } } });
     const items = rows.slice(0, 20).map(e => ({ id: e.id, partnerId: e.partnerId, referralId: e.referralId, paymentId: e.payment?.externalId ?? null,
-      kind: e.kind, amount: e.amountKopecks / 100, createdAt: e.createdAt.toISOString(), availableAt: e.availableAt.toISOString(), description: e.description }));
+      kind: e.kind, amount: e.amountKopecks / 100, createdAt: e.createdAt.toISOString(), availableAt: e.availableAt.toISOString(), description: e.kind === 'commission' ? e.description.replace(/^Комиссия /, 'Вознаграждение ') : e.description }));
     return { items, nextCursor: rows.length > 20 ? items[items.length - 1].id : null };
   }
 
@@ -168,7 +168,7 @@ export class PartnerService {
           return { id: r.id, partnerId: r.partnerId, company: r.referredUser.ownedWorkspaces[0]?.company || 'Компания не указана', registeredAt: r.registeredAt.toISOString(), status };
         }),
         payments: payments.map(p => ({ id: p.externalId, referralId: p.referralId, amount: p.amountKopecks / 100, refundedAmount: p.refundedKopecks / 100, paidAt: p.paidAt.toISOString() })),
-        ledger: ledger.map(e => ({ id: e.id, partnerId: e.partnerId, referralId: e.referralId, paymentId: e.payment?.externalId ?? null, kind: e.kind, amount: e.amountKopecks / 100, createdAt: e.createdAt.toISOString(), availableAt: e.availableAt.toISOString(), description: e.description, ...(!userId ? { actor: actors.get(e.actorId) ?? e.actorId } : {}) })),
+        ledger: ledger.map(e => ({ id: e.id, partnerId: e.partnerId, referralId: e.referralId, paymentId: e.payment?.externalId ?? null, kind: e.kind, amount: e.amountKopecks / 100, createdAt: e.createdAt.toISOString(), availableAt: e.availableAt.toISOString(), description: e.kind === 'commission' ? e.description.replace(/^Комиссия /, 'Вознаграждение ') : e.description, ...(!userId ? { actor: actors.get(e.actorId) ?? e.actorId } : {}) })),
         payouts: payouts.map(p => ({ id: p.id, partnerId: p.partnerId, amount: p.amountKopecks / 100, status: p.status, createdAt: p.createdAt.toISOString(), reviewNote: p.reviewNote, paidAt: p.paidAt?.toISOString() ?? null, paidAmount: p.paidKopecks === null ? null : p.paidKopecks / 100, details: p.details })),
         terms: this.termsView(terms), currentPartnerId: userId ? partners[0]?.id ?? '' : '',
         notificationUnreadCount,
@@ -325,12 +325,17 @@ export class PartnerService {
 
   private async createPayment(tx: Tx, data: { referralId: string; partnerId: string; registeredAt: Date; externalId: string; orderId?: string; amountKopecks: number; paidAt: Date; actor: string }) {
     const terms = await this.termsAt(tx, data.paidAt);
-    const eligible = data.paidAt >= data.registeredAt && data.paidAt < addMonths(data.registeredAt, terms.eligibleMonths);
+    const firstPayment = await tx.partnerPayment.findFirst({
+      where: { referralId: data.referralId }, orderBy: [{ paidAt: 'asc' }, { id: 'asc' }], select: { paidAt: true },
+    });
+    // Both entry points hold the partner lock. Refunds do not restart this period.
+    const firstPaidAt = firstPayment && firstPayment.paidAt < data.paidAt ? firstPayment.paidAt : data.paidAt;
+    const eligible = data.paidAt >= data.registeredAt && data.paidAt < addMonths(firstPaidAt, terms.eligibleMonths);
     const commissionKopecks = eligible ? proportional(data.amountKopecks, terms.commissionBps, 10000) : 0;
     const holdDays = COMMISSION_HOLD_ENABLED ? terms.holdDays : 0;
     const availableAt = new Date(data.paidAt.getTime() + holdDays * DAY);
     const payment = await tx.partnerPayment.create({ data: { externalId: data.externalId, orderId: data.orderId, referralId: data.referralId, amountKopecks: data.amountKopecks, commissionKopecks, termsId: terms.id, paidAt: data.paidAt, availableAt } });
-    if (commissionKopecks > 0) await tx.partnerLedgerEntry.create({ data: { partnerId: data.partnerId, referralId: data.referralId, paymentId: payment.id, kind: 'commission', amountKopecks: commissionKopecks, availableAt, description: `Комиссия ${terms.commissionBps / 100}% по оплате ${data.externalId}`, actorId: data.actor, operationKey: `commission:${payment.id}` } });
+    if (commissionKopecks > 0) await tx.partnerLedgerEntry.create({ data: { partnerId: data.partnerId, referralId: data.referralId, paymentId: payment.id, kind: 'commission', amountKopecks: commissionKopecks, availableAt, description: `Вознаграждение ${terms.commissionBps / 100}% по оплате ${data.externalId}`, actorId: data.actor, operationKey: `commission:${payment.id}` } });
     return payment;
   }
 

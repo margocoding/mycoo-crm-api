@@ -49,4 +49,4 @@ export class InvitationDto extends MemberRoleDto {
   name?: string;
 }
 
-export class AcceptInvitationDto extends PartialType(PickType(RegisterUserDto, ['password'] as const)) {}
+export class AcceptInvitationDto extends PartialType(PickType(RegisterUserDto, ['password', 'consents'] as const)) {}

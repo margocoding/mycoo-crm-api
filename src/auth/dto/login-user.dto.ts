@@ -1,3 +1,4 @@
+import { OptionalConsentDto } from '../consent.js';
 import { ApiProperty } from "@nestjs/swagger";
 import {
   IsEmail,
@@ -7,7 +8,7 @@ import {
   Matches,
 } from "class-validator";
 
-export class LoginUserDto {
+export class LoginUserDto extends OptionalConsentDto {
   @ApiProperty({
     example: "you@company.ru",
     description: "Email пользователя",

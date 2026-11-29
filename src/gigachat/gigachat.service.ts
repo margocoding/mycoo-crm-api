@@ -257,11 +257,11 @@ export class GigachatService {
 
   private cooError(error: UpstreamError, hasDocuments: boolean): HttpException | undefined {
     if (error.status === 422)
-      return new BadRequestException({ code: 'AI_COO_CONTEXT_TOO_LARGE', message: 'GigaChat не смог обработать этот объём данных. Сократите вопрос или удалите ненужные документы.' });
+      return new BadRequestException({ code: 'AI_COO_CONTEXT_TOO_LARGE', message: 'AI-помощник не смог обработать этот объём данных. Сократите вопрос или удалите ненужные документы.' });
     if (hasDocuments && error.status === 404)
-      return new BadRequestException({ code: 'AI_COO_DOCUMENT_UNAVAILABLE', message: 'Документ или выбранная модель недоступны в GigaChat. Загрузите документ заново; если ошибка повторяется, обратитесь к администратору.' });
+      return new BadRequestException({ code: 'AI_COO_DOCUMENT_UNAVAILABLE', message: 'Документ недоступен для обработки. Загрузите документ заново; если ошибка повторяется, обратитесь к администратору.' });
     if (hasDocuments && [400, 413, 415].includes(error.status ?? 0))
-      return new BadRequestException({ code: 'AI_COO_DOCUMENT_REJECTED', message: 'GigaChat не смог обработать документ. Проверьте формат, размер и наличие читаемого текста.' });
+      return new BadRequestException({ code: 'AI_COO_DOCUMENT_REJECTED', message: 'Не удалось обработать документ. Проверьте формат, размер и наличие читаемого текста.' });
   }
 
   private validateClientId(clientId: string) {
