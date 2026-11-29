@@ -32,6 +32,7 @@ const base = await app.getUrl();
 const prisma = app.get(PrismaService), service = app.get(PartnerService);
 const tag = randomBytes(6).toString('hex');
 const checks = [];
+const consents = { version: '2026-11-28', personalData: true, offer: true, marketing: false };
 async function check(name, action) { await action(); checks.push(name); console.log(`PASS ${name}`); }
 async function call(path, { token, body, method = body ? 'POST' : 'GET', status } = {}) {
   const response = await fetch(`${base}/api${path}`, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -44,7 +45,7 @@ async function call(path, { token, body, method = body ? 'POST' : 'GET', status 
 async function register(label, partnerCode, referralCode) {
   const email = `${label}.${tag}@example.test`;
   await call('/auth/check-email', { body: { email } });
-  return call('/auth/register', { body: { email, password: `Integration9${tag}`, code: '111111', ...(partnerCode ? { partnerCode } : {}), ...(referralCode ? { referralCode } : {}) } });
+  return call('/auth/register', { body: { consents, email, password: `Integration9${tag}`, code: '111111', ...(partnerCode ? { partnerCode } : {}), ...(referralCode ? { referralCode } : {}) } });
 }
 const details = { recipient: 'Тестовый партнёр', taxId: '123456789012', bank: 'Тестовый банк', account: '40817810000000000001', bic: '044525225', legalForm: 'self-employed' };
 let partner, outsider, client, partnerId, referral, adminToken, payment, payoutId;
@@ -333,6 +334,32 @@ try {
     assert.equal(second.nextCursor, null);
     const foreign = await prisma.partnerLedgerEntry.findFirstOrThrow({ where: { partner: { userId: maturePartner.user.id } } });
     await call(`/partners/me/ledger?cursor=${foreign.id}`, { token: partner.accessToken, status: 400 });
+  });
+  await check('reward window starts at the first payment and lasts six calendar months', async () => {
+    const partnerData = await call('/partners/me', { token: partner.accessToken });
+    const lateClient = await register('late-client', partnerData.partners[0].code);
+    const referral = await prisma.partnerReferral.findUniqueOrThrow({ where: { referredUserId: lateClient.user.id } });
+    await prisma.partnerReferral.update({ where: { id: referral.id }, data: { registeredAt: new Date('2024-01-01T00:00:00Z') } });
+    await prisma.partnerTerms.create({ data: { commissionBps: 1000, eligibleMonths: 6, holdDays: 0, minimumPayoutKopecks: 100,
+      effectiveAt: new Date('2024-01-01T00:00:00Z'), actorId: 'integration' } });
+    for (const [suffix, paidAt, expected] of [
+      ['first', '2025-01-31T12:00:00Z', 10000],
+      ['last', '2025-07-31T11:59:59Z', 10000],
+      ['boundary', '2025-07-31T12:00:00Z', 0],
+    ]) {
+      const externalId = `six-months-${tag}-${suffix}`;
+      const body = { referralId: referral.id, paymentId: externalId, amount: 1000, date: paidAt, idempotencyKey: randomUUID() };
+      await call('/partner-admin/payments', { token: adminToken, body });
+      await call('/partner-admin/payments', { token: adminToken, body });
+      const payment = await prisma.partnerPayment.findUniqueOrThrow({ where: { externalId } });
+      assert.equal(payment.commissionKopecks, expected);
+      assert.equal(await prisma.partnerLedgerEntry.count({ where: { paymentId: payment.id } }), expected ? 1 : 0);
+    }
+    const first = await prisma.partnerPayment.findUniqueOrThrow({ where: { externalId: `six-months-${tag}-first` } });
+    await call(`/partner-admin/payments/${first.externalId}/refunds`, { token: adminToken, body: { idempotencyKey: randomUUID(), amount: 1000, reason: 'Полный возврат' } });
+    await call('/partner-admin/payments', { token: adminToken, body: { referralId: referral.id, paymentId: `six-after-refund-${tag}`, amount: 1000, date: '2025-08-01T00:00:00Z', idempotencyKey: randomUUID() } });
+    assert.equal((await prisma.partnerPayment.findUniqueOrThrow({ where: { externalId: `six-after-refund-${tag}` } })).commissionKopecks, 0);
+    assert.equal((await prisma.partnerPayment.findUniqueOrThrow({ where: { id: first.id } })).commissionKopecks, 10000);
   });
   await check('credential rotation revokes all old sessions and logout revokes new one', async () => {
     const second = await call('/partner-admin/login', { body: { login: adminLogin, password } });

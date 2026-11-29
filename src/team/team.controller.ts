@@ -75,6 +75,6 @@ export class InvitationsController {
   @UseGuards(OptionalJwtAuthGuard)
   @HttpCode(200)
   accept(@Param('token') token: string, @Body() dto: AcceptInvitationDto, @Req() req: AuthenticatedRequest) {
-    return this.team.accept(token, dto.password, req.user?.sub);
+    return this.team.accept(token, dto.password, req.user?.sub, dto.consents);
   }
 }

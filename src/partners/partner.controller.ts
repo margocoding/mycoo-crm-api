@@ -8,7 +8,7 @@ import { PartnerDetailsDto, RegisterPartnerDto, RequestPartnerPayoutDto } from '
 
 interface PartnerRequest extends Request { user: JwtPayload }
 function userId(req: PartnerRequest): string {
-  if (typeof req.user?.sub !== 'string' || !req.user.sub) throw new UnauthorizedException('Войдите в аккаунт MyCoo.');
+  if (typeof req.user?.sub !== 'string' || !req.user.sub) throw new UnauthorizedException('Войдите в аккаунт MyCOO.');
   return req.user.sub;
 }
 

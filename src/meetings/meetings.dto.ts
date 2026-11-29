@@ -40,6 +40,7 @@ export class MeetingDto {
   @IsDateString() startsAt!: string;
   @IsInt() @Min(5) @Max(480) duration!: number;
   @IsString() @Length(1, 128) departmentId!: string;
+  @IsOptional() @IsBoolean() externalClient?: boolean;
   @IsArray()
   @ArrayMaxSize(100)
   @ArrayUnique((p: MeetingParticipantDto) => p.personId)

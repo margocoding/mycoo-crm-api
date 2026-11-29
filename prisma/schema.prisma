@@ -41,8 +41,23 @@ model User {
   partnerReferral     PartnerReferral?
   aiCooConversations  AiCooConversation[]
   identities          OAuthIdentity[]
+  consents            AuthConsent[]
 
   @@map("users")
+}
+
+model AuthConsent {
+  id              String   @id @default(cuid())
+  userId          String   @map("user_id")
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documentVersion String   @map("document_version")
+  personalData    Boolean  @map("personal_data")
+  offer           Boolean
+  marketing       Boolean
+  source          String
+  createdAt       DateTime @default(now()) @map("created_at")
+  @@index([userId, createdAt])
+  @@map("auth_consents")
 }
 
 model Workspace {
@@ -580,6 +595,7 @@ model Meeting {
   organizer User @relation("MeetingOrganizer", fields: [organizerId], references: [id])
   roomName String @unique @map("room_name")
   guestInviteToken String @unique @default(dbgenerated("(gen_random_uuid())::text")) @map("guest_invite_token")
+  externalClient Boolean @default(false) @map("external_client")
   title String
   kind String @default("operations")
   objective String @default("")

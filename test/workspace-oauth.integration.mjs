@@ -15,18 +15,19 @@ Object.assign(process.env, { DATABASE_URL: database.href, REDIS_URL: redis.href,
   GIGACHAT_CREDENTIALS: '', YANDEX_ID_CLIENT_ID: 'integration-app',
   YANDEX_ID_REDIRECT_URI: 'https://api.example.test/api/auth/oauth/yandex/callback', APP_URL: 'http://127.0.0.1',
 });
-const [{ WorkspaceModule }, { TeamModule }, { BillingModule }, { PrismaService }, { AuthService }] = await Promise.all([
+const [{ WorkspaceModule }, { TeamModule }, { BillingModule }, { PrismaService }, { AuthService }, { MeetingsModule }] = await Promise.all([
   import('../dist/src/workspace/workspace.module.js'), import('../dist/src/team/team.module.js'),
-  import('../dist/src/billing/billing.module.js'), import('../dist/prisma/prisma.service.js'), import('../dist/src/auth/auth.service.js'),
+  import('../dist/src/billing/billing.module.js'), import('../dist/prisma/prisma.service.js'), import('../dist/src/auth/auth.service.js'), import('../dist/src/meetings/meetings.module.js'),
 ]);
 class TestModule {}
-Module({ imports: [ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }), WorkspaceModule, TeamModule, BillingModule] })(TestModule);
+Module({ imports: [ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }), WorkspaceModule, TeamModule, BillingModule, MeetingsModule] })(TestModule);
 const app = await NestFactory.create(TestModule, { logger: ['error'] });
 app.setGlobalPrefix('api');
 app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
 await app.listen(0, '127.0.0.1');
 const base = await app.getUrl();
 const prisma = app.get(PrismaService), auth = app.get(AuthService), tag = randomBytes(8).toString('hex');
+const consents = { version: '2026-11-28', personalData: true, offer: true, marketing: false };
 const nativeFetch = globalThis.fetch;
 let passed = 0;
 async function call(path, { token, body, method = body === undefined ? 'GET' : 'POST', status = 200 } = {}) {
@@ -63,6 +64,37 @@ async function invitation(owner, workspace, person) {
 try {
   const owner = await account('owner'), second = await account('second'), employee = await account('employee'), racer = await account('racer');
   const first = await company(owner), other = await company(second);
+  await check('email registration and invitation persist explicit consents without requiring marketing', async () => {
+    const email = `consent.${tag}@example.test`, password = 'Integration9Aa1';
+    await call('/auth/check-email', { body: { email } });
+    const input = { email, password, code: '111111' };
+    for (const choice of [undefined, { ...consents, offer: false }, { ...consents, personalData: false }, { ...consents, version: 'old' }]) {
+      await call('/auth/register', { body: { ...input, consents: choice }, status: 400 });
+      assert.equal(await prisma.user.count({ where: { email } }), 0);
+    }
+    const registered = await call('/auth/register', { body: { ...input, consents } });
+    const saved = await prisma.authConsent.findFirstOrThrow({ where: { userId: registered.user.id } });
+    assert.equal(saved.marketing, false); assert.equal(saved.documentVersion, consents.version); assert(saved.createdAt);
+    const invitedEmail = `consent-invite.${tag}@example.test`;
+    const token = await invitation(owner, first, { user: { email: invitedEmail } });
+    await call(`/invitations/${token}/accept`, { body: { password }, status: 400 });
+    const accepted = await call(`/invitations/${token}/accept`, { body: { password, consents: { ...consents, marketing: true } } });
+    const invitationConsent = await prisma.authConsent.findFirstOrThrow({ where: { userId: accepted.user.id } });
+    assert.equal(invitationConsent.source, 'invitation'); assert.equal(invitationConsent.marketing, true);
+  });
+  await check('external-client meetings keep their responsible department and access boundaries', async () => {
+    const path = `/workspace/${first.id}/meetings`;
+    const draft = { title: 'Встреча с клиентом', kind: 'other', objective: 'Согласовать сроки', startsAt: new Date(Date.now() + 3600000).toISOString(),
+      duration: 60, departmentId: first.departmentId, externalClient: true, participants: [], agenda: '', waitingRoom: true, muteOnEntry: true, allowScreenShare: true };
+    const meeting = await call(path, { token: owner.accessToken, body: draft, status: 201 });
+    const detail = await call(path + '/' + meeting.id, { token: owner.accessToken });
+    assert.equal(detail.externalClient, true); assert.equal(detail.departmentId, first.departmentId);
+    assert.equal((await call(path, { token: owner.accessToken })).meetings.find(item => item.id === meeting.id).externalClient, true);
+    await call(path + '/' + meeting.id, { token: employee.accessToken, status: 404 });
+    await call(path, { token: owner.accessToken, body: { ...draft, departmentId: other.departmentId }, status: 404 });
+    await call(path + '/' + meeting.id, { token: owner.accessToken, method: 'PATCH', body: { ...draft, externalClient: false } });
+    assert.equal((await call(path + '/' + meeting.id, { token: owner.accessToken })).externalClient, false);
+  });
   await check('one workspace guard and owner-only lifecycle', async () => {
     const conflict = await call('/workspace/onboarding/company', { token: owner.accessToken, body: companyData, status: 409 });
     assert.equal(conflict.code, 'WORKSPACE_MEMBERSHIP_CONFLICT'); assert.equal(conflict.workspace.isOwner, true);
@@ -135,13 +167,15 @@ try {
       return nativeFetch(url, options);
     };
     const ticket = await oauth.callback('yandex', { state: start.searchParams.get('state'), code: 'local-provider-code' });
-    assert.equal((await call('/auth/oauth/exchange', { body: { ticket, codeVerifier: verifier } })).requiresEmail, true);
+    assert.equal((await call('/auth/oauth/exchange', { body: { ticket, codeVerifier: verifier } })).requiresConsent, true);
+    assert.equal((await call('/auth/oauth/exchange', { body: { ticket, codeVerifier: verifier, consents } })).requiresEmail, true);
     assert.equal(await prisma.oAuthIdentity.count({ where: { subject: tag } }), 0);
     await call('/auth/check-email', { body: { email: second.user.email } });
-    const result = await call('/auth/oauth/exchange', { body: { ticket, codeVerifier: verifier, email: second.user.email, code: '111111' } });
+    const result = await call('/auth/oauth/exchange', { body: { ticket, codeVerifier: verifier, consents, email: second.user.email, code: '111111' } });
+    assert.equal((await prisma.authConsent.findFirstOrThrow({ where: { userId: second.user.id, source: 'yandex' } })).marketing, false);
     assert.equal(result.user.id, second.user.id); assert.equal(result.returnTo, '/partner/account');
     assert.equal(await prisma.oAuthIdentity.count({ where: { subject: tag } }), 1);
-    await call('/auth/oauth/exchange', { body: { ticket, codeVerifier: verifier }, status: 400 });
+    await call('/auth/oauth/exchange', { body: { ticket, codeVerifier: verifier, consents }, status: 400 });
     globalThis.fetch = nativeFetch;
   });
   console.log(`PASS ${passed} workspace/OAuth integration scenarios`);

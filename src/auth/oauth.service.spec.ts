@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash, randomBytes } from 'node:crypto';
 import { OAuthService, safeReturnTo } from './oauth.service.js';
 
+const consents = { version: '2026-11-28', personalData: true, offer: true, marketing: false };
 const proof = (v: string) => createHash('sha256').update(v).digest('base64url');
 const redisKey = (kind: string, value: string) => `oauth:${kind}:${proof(value)}`;
 function setup(enabled = true) {
@@ -16,7 +17,7 @@ function setup(enabled = true) {
     setNxEx: vi.fn(async (key: string) => { if (records.has(key)) return false; records.set(key, true); return true; }),
     delete: vi.fn(async (key: string) => { records.delete(key); }),
   };
-  const prisma = { oAuthIdentity: { findUnique: vi.fn(async () => null) } };
+  const prisma = { authConsent: { create: vi.fn() }, oAuthIdentity: { findUnique: vi.fn(async () => null) } };
   const auth = { buildAuthRdo: vi.fn(async (user: unknown) => ({ accessToken: 'unit-session', user })), confirmOAuthEmail: vi.fn() };
   const config = new ConfigService(enabled ? { YANDEX_ID_CLIENT_ID: 'app-id', YANDEX_ID_REDIRECT_URI: 'https://api.example.test/api/auth/oauth/yandex/callback',
     VK_ID_CLIENT_ID: 'vk-app-id', VK_ID_REDIRECT_URI: 'https://api.example.test/api/auth/oauth/vk/callback', APP_URL: 'https://example.test' } : {});
@@ -45,7 +46,7 @@ describe('OAuth login boundary', () => {
     vi.stubGlobal('fetch', fetcher);
     const ticket = await service.callback('yandex', { state, code: 'provider-code' });
     await expect(service.callback('yandex', { state, code: 'provider-code' })).rejects.toMatchObject({ status: 400 });
-    expect(await service.exchange({ ticket, codeVerifier: verifier })).toEqual({ requiresEmail: true, email: 'owner@example.test' });
+    expect(await service.exchange({ ticket, codeVerifier: verifier, consents })).toEqual({ requiresEmail: true, email: 'owner@example.test' });
     expect(auth.buildAuthRdo).not.toHaveBeenCalled();
     expect(JSON.stringify(records.get(redisKey('ticket', ticket)))).not.toContain('provider-token');
     expect(fetcher.mock.calls[1][1].headers.Authorization).toBe('OAuth provider-token');
@@ -62,9 +63,14 @@ describe('OAuth login boundary', () => {
     const ticket = randomBytes(32).toString('base64url');
     records.set(redisKey('ticket', ticket), { ...dto, provider: 'yandex', subject: '123' });
     prisma.oAuthIdentity.findUnique.mockResolvedValue({ user: { id: 'linked', email: 'owner@example.test' } } as any);
-    const result = await service.exchange({ ticket, codeVerifier: verifier });
+    expect(await service.exchange({ ticket, codeVerifier: verifier })).toEqual({ requiresConsent: true });
+    expect(prisma.oAuthIdentity.findUnique).not.toHaveBeenCalled();
+    expect(records.has(redisKey('ticket', ticket))).toBe(true);
+    await expect(service.exchange({ ticket, codeVerifier: verifier, consents: { ...consents, offer: false } })).rejects.toMatchObject({ status: 400 });
+    const result = await service.exchange({ ticket, codeVerifier: verifier, consents });
+    expect(prisma.authConsent.create).toHaveBeenCalledWith({ data: { userId: 'linked', documentVersion: consents.version, personalData: true, offer: true, marketing: false, source: 'yandex', createdAt: expect.any(Date) } });
     expect(result).toMatchObject({ user: { id: 'linked' }, returnTo: '/invite/sample' });
-    await expect(service.exchange({ ticket, codeVerifier: verifier })).rejects.toMatchObject({ status: 400 });
+    await expect(service.exchange({ ticket, codeVerifier: verifier, consents })).rejects.toMatchObject({ status: 400 });
   });
   it('rejects Yandex responses for another app and VK subject substitution', async () => {
     const { service, dto } = setup();

@@ -1,4 +1,5 @@
 import { ApiProperty } from "@nestjs/swagger";
+import { RequiredConsentDto } from '../consent.js';
 import {
   IsEmail,
   IsNotEmpty,
@@ -8,7 +9,7 @@ import {
   Matches,
 } from "class-validator";
 
-export class RegisterUserDto {
+export class RegisterUserDto extends RequiredConsentDto {
   @ApiProperty({ required: false, description: 'Код партнёра, пригласившего нового клиента' })
   @IsOptional()
   @IsString()
