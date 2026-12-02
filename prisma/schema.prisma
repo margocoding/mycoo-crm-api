@@ -42,8 +42,62 @@ model User {
   aiCooConversations  AiCooConversation[]
   identities          OAuthIdentity[]
   consents            AuthConsent[]
+  supportTickets      SupportTicket[]
 
   @@map("users")
+}
+
+enum SupportStatus {
+  OPEN
+  WAITING_USER
+  CLOSED
+}
+
+enum SupportCategory {
+  GENERAL
+  BILLING
+  MEETINGS
+  TECHNICAL
+}
+
+model SupportTicket {
+  id              String @id @default(cuid())
+  number          Int @unique @default(autoincrement())
+  userId          String @map("user_id")
+  user            User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject         String @db.VarChar(160)
+  category        SupportCategory
+  status          SupportStatus @default(OPEN)
+  requestId       String @map("request_id")
+  userUnread      Boolean @default(false) @map("user_unread")
+  adminUnread     Boolean @default(true) @map("admin_unread")
+  lastMessageId   String? @map("last_message_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  messages        SupportMessage[]
+
+  @@unique([userId, requestId])
+  @@index([userId, updatedAt, id])
+  @@index([status, updatedAt, id])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id            String @id @default(cuid())
+  ticketId      String @map("ticket_id")
+  ticket        SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorKey     String @map("author_key")
+  fromSupport   Boolean @map("from_support")
+  body          String
+  requestId     String @map("request_id")
+  emailStatus   NotificationEmailStatus @default(SKIPPED) @map("email_status")
+  emailSentAt   DateTime? @map("email_sent_at")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@unique([ticketId, authorKey, requestId])
+  @@index([ticketId, createdAt, id])
+  @@index([emailStatus, id])
+  @@map("support_messages")
 }
 
 model AuthConsent {
