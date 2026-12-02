@@ -13,5 +13,6 @@ import { PartnerNotificationEmails } from './partner-notification-emails.js';
   imports: [PartnerCoreModule, AuthModule, RedisModule, MailModule],
   controllers: [PartnerController, PartnerAdminController],
   providers: [PartnerAdminAuthService, PartnerAdminGuard, PartnerNotificationEmails],
+  exports: [PartnerAdminAuthService, PartnerAdminGuard],
 })
 export class PartnerModule {}

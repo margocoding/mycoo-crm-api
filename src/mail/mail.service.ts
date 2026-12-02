@@ -45,6 +45,23 @@ export class MailService {
 
   get configured(): boolean { return this.transporter !== null; }
 
+  async sendSupportReply(email: string, id: string, ticketId: string, number: number, subject: string, message: string): Promise<void> {
+    if (!this.transporter) throw new Error('SMTP is not configured');
+    const link = new URL('/support/' + encodeURIComponent(ticketId), this.config.get('APP_URL', 'https://mycoo.io'));
+    if (!['http:', 'https:'].includes(link.protocol)) throw new Error('APP_URL must use HTTP or HTTPS');
+    const escape = (value: string) => value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+    const title = `Ответ на обращение №${number}`;
+    const result = await this.transporter.sendMail({
+      from: this.config.get('MAIL_FROM', 'MyCOO <no-reply@mycoo.io>'), to: email,
+      messageId: `<support.${id}@mycoo.io>`, subject: `${title} — MyCOO`,
+      text: `${subject}\n\n${message}\n\nПродолжить переписку: ${link.href}\nОтветьте в личном кабинете, а не на это письмо.`,
+      html: this.renderTemplate(this.loadTemplate('notification.html'), {
+        title, company: escape(subject), message: escape(message).replace(/\n/g, '<br>') + '<br><br>Ответьте в личном кабинете, а не на это письмо.', link: escape(link.href),
+      }),
+    });
+    if (!result.accepted?.length) throw new Error('Support reply was not accepted');
+  }
+
   async sendPartnerNotification(email: string, id: string, title: string, message: string): Promise<void> {
     if (!this.transporter) throw new Error('SMTP is not configured');
     const link = new URL('/partner/account/notifications', this.config.get('APP_URL', 'https://mycoo.io'));

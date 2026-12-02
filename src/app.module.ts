@@ -14,6 +14,7 @@ import { MeetingsModule } from './meetings/meetings.module.js';
 import { AiCooModule } from './ai-coo/ai-coo.module.js';
 import { PartnerModule } from './partners/partner.module.js';
 import { UsageModule } from './usage/usage.module.js';
+import { SupportModule } from './support/support.module.js';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { UsageModule } from './usage/usage.module.js';
     MeetingsModule,
     AiCooModule,
     PartnerModule,
+    SupportModule,
   ],
 })
 export class AppModule {}

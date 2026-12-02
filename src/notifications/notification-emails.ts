@@ -4,8 +4,9 @@ import { Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { MailService } from '../mail/mail.service.js';
+import { SUPPORT_CHANNEL } from '../support/support.events.js';
 
-type EmailJob = { id?: string };
+type EmailJob = { id?: string; support?: boolean };
 const ATTEMPTS = 6;
 
 @Injectable()
@@ -36,13 +37,18 @@ export class NotificationEmails implements OnModuleInit, OnModuleDestroy {
         removeOnComplete: true, removeOnFail: 100 } });
     this.queue.on('error', () => this.logger.warn('Notification queue error'));
     this.worker = new Worker<EmailJob>('notification-emails', async job => {
-      if (job.name === 'dispatch') return this.dispatch();
+      if (job.name === 'dispatch') { await this.dispatch(); return this.dispatchSupport(); }
       if (!job.data.id) return;
-      try { await this.deliver(job.data.id); }
+      try { if (job.data.support) await this.deliverSupport(job.data.id); else await this.deliver(job.data.id); }
       catch {
-        if (job.attemptsMade + 1 >= (job.opts.attempts ?? ATTEMPTS)) await this.prisma.notification.updateMany({
-          where: { id: job.data.id, emailStatus: 'PENDING' }, data: { emailStatus: 'FAILED' },
-        });
+        if (job.attemptsMade + 1 >= (job.opts.attempts ?? ATTEMPTS)) {
+          const change = { where: { id: job.data.id, emailStatus: 'PENDING' as const }, data: { emailStatus: 'FAILED' as const } };
+          if (job.data.support) {
+            await this.prisma.supportMessage.updateMany(change);
+            await this.supportEmailChanged(job.data.id);
+          }
+          else await this.prisma.notification.updateMany(change);
+        }
         // Do not put SMTP errors containing addresses or credentials in Redis/logs.
         throw new Error('Notification email delivery failed');
       }
@@ -94,6 +100,37 @@ export class NotificationEmails implements OnModuleInit, OnModuleDestroy {
     }
     await this.mail.sendNotification(item.recipient.email, item.id, item.kind, item.workspace.company || 'Ваша компания', item.message);
     await this.prisma.notification.updateMany({ where: { id, emailStatus: 'PENDING' }, data: { emailStatus: 'SENT', emailSentAt: new Date() } });
+  }
+
+  private async dispatchSupport() {
+    let cursor: string | undefined;
+    while (!this.closing) {
+      const rows = await this.prisma.supportMessage.findMany({ where: { emailStatus: 'PENDING',
+        ...(cursor ? { id: { gt: cursor } } : {}) }, orderBy: { id: 'asc' }, take: 200, select: { id: true } });
+      for (const { id } of rows) {
+        const jobId = `support-${id}`;
+        const previous = await this.queue!.getJob(jobId);
+        if (previous && await previous.getState() === 'failed') await previous.remove();
+        await this.queue!.add('support', { id, support: true }, { jobId });
+      }
+      if (rows.length < 200) return;
+      cursor = rows[rows.length - 1].id;
+    }
+  }
+
+  async deliverSupport(id: string) {
+    const item = await this.prisma.supportMessage.findUnique({ where: { id }, include: { ticket: { include: { user: { select: { email: true } } } } } });
+    if (!item || !item.fromSupport || item.emailStatus !== 'PENDING') return;
+    await this.mail.sendSupportReply(item.ticket.user.email, item.id, item.ticketId, item.ticket.number, item.ticket.subject, item.body);
+    await this.prisma.supportMessage.updateMany({ where: { id, emailStatus: 'PENDING' }, data: { emailStatus: 'SENT', emailSentAt: new Date() } });
+    await this.supportEmailChanged(id);
+  }
+
+  private async supportEmailChanged(id: string) {
+    try {
+      const item = await this.prisma.supportMessage.findUnique({ where: { id }, select: { ticketId: true, ticket: { select: { userId: true } } } });
+      if (item) await this.producer?.publish(SUPPORT_CHANNEL, JSON.stringify({ source: 'email', ticketId: item.ticketId, userId: item.ticket.userId }));
+    } catch { this.logger.warn('Support email status will refresh on reconnect'); }
   }
 
   async onModuleDestroy() {
