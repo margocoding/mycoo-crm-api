@@ -25,6 +25,7 @@ function fixture(status = 'completed') {
     id: 'r1',
     meetingId: 'm1',
     status: 'transcribing',
+    createdAt: new Date(),
     fileKey: 'meetings/meeting_one/recording.mp4',
     processingUntil: null,
     attempts: 0,
@@ -37,6 +38,10 @@ function fixture(status = 'completed') {
   const db: any = {
     meetingRecording: {
       updateMany: vi.fn(async ({ where, data }) => {
+        if (typeof where.status === 'string' && where.status !== recording.status)
+          return { count: 0 };
+        if (where.status?.in && !where.status.in.includes(recording.status))
+          return { count: 0 };
         if (
           where.OR &&
           recording.processingUntil &&
@@ -45,6 +50,11 @@ function fixture(status = 'completed') {
           return { count: 0 };
         Object.assign(recording, data);
         return { count: 1 };
+      }),
+      updateManyAndReturn: vi.fn(async ({ where, data }) => {
+        if (where.processingUntil !== recording.processingUntil) return [];
+        Object.assign(recording, data);
+        return [{ status: recording.status }];
       }),
       update: vi.fn(async ({ data }) => {
         Object.assign(recording, data);
@@ -85,6 +95,101 @@ function fixture(status = 'completed') {
   return { meeting, recording, db, calls, usage, make };
 }
 describe('Meeting processing recovery', () => {
+  function startup() {
+    const f = fixture('live');
+    Object.assign(f.recording, { status: 'starting', fileKey: null, egressId: null });
+    const worker = f.make();
+    const wake = vi.spyOn(worker, 'enqueueCapture').mockResolvedValue(undefined);
+    return { ...f, worker, wake };
+  }
+
+  it('does not launch Egress or keep reserved space in a room with no published tracks', async () => {
+    const f = startup();
+    f.calls.request.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      { tracks: [] }, { tracks: [] },
+    ]);
+    await f.worker.recording('r1', true);
+    expect(f.calls.request.mock.calls.map(c => c[1])).toEqual(['/recordings', '/participants']);
+    expect(f.recording.status).toBe('failed');
+    expect(f.recording.error).toContain('микрофон');
+    expect(f.usage.releaseStorage).toHaveBeenCalledWith(f.db, 'recording:r1');
+    expect(f.wake).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('starts on another participant’s track (muted=%s) and polls the same capture until active', async (muted) => {
+    const f = startup();
+    f.calls.request.mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ tracks: [] }, { tracks: [{ muted }] }])
+      .mockResolvedValueOnce({ id: 'EG_one', status: 0 })
+      .mockResolvedValueOnce([{ id: 'EG_one', status: 1 }]);
+    await f.worker.recording('r1', true);
+    expect(f.recording).toMatchObject({ status: 'starting', egressId: 'EG_one' });
+    expect(f.wake).toHaveBeenCalledWith('r1', 2000);
+    await f.worker.recording('r1', true);
+    expect(f.recording.status).toBe('recording');
+    expect(f.calls.request.mock.calls.filter(c => c[2] === 'POST')).toHaveLength(1);
+    expect(f.usage.releaseStorage).not.toHaveBeenCalled();
+  });
+
+  it('recovers the exact segment after a lost response and clears the transient error', async () => {
+    const f = startup();
+    Object.assign(f.recording, { error: 'Timeout', attempts: 2 });
+    f.calls.request.mockResolvedValue([
+      { id: 'EG_old', recordingId: 'previous', status: 3 },
+      { id: 'EG_one', recordingId: 'r1', status: 1 },
+    ]);
+    await f.worker.recording('r1');
+    expect(f.calls.request).toHaveBeenCalledTimes(1);
+    expect(f.recording).toMatchObject({ status: 'recording', attempts: 0, error: null, egressId: 'EG_one' });
+  });
+
+  it('keeps a stop requested while the start response was in flight', async () => {
+    const f = startup();
+    f.calls.request.mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ tracks: [{ muted: false }] }])
+      .mockImplementationOnce(async () => {
+        f.recording.status = 'stopping';
+        return { id: 'EG_one', status: 1 };
+      });
+    await f.worker.recording('r1');
+    expect(f.recording).toMatchObject({ status: 'stopping', egressId: 'EG_one' });
+    expect(f.wake).toHaveBeenCalledWith('r1', 2000);
+  });
+
+  it('bounds startup and releases a confirmed abort even with a placeholder filename', async () => {
+    const f = startup();
+    Object.assign(f.recording, { createdAt: new Date(Date.now() - 61_000), egressId: 'EG_one' });
+    f.calls.request.mockResolvedValueOnce([{ id: 'EG_one', status: 0 }])
+      .mockResolvedValueOnce([{ id: 'EG_one', status: 5, files: [{ filename: 'target.mp4', size: '0' }] }]);
+    await f.worker.recording('r1');
+    expect(f.calls.request).toHaveBeenCalledWith('meeting_one', '/recordings/stop', 'POST', { egressId: 'EG_one' });
+    expect(f.recording.status).toBe('failed');
+    expect(f.usage.releaseStorage).toHaveBeenCalledOnce();
+    expect(f.wake).not.toHaveBeenCalled();
+  });
+
+  it('does not waste retries on a confirmed abort or wake a finished segment', async () => {
+    const f = startup();
+    Object.assign(f.recording, { status: 'stopping', egressId: 'EG_one' });
+    f.calls.request.mockResolvedValue([{ id: 'EG_one', status: 5, files: [] }]);
+    await f.worker.recording('r1', true);
+    await f.worker.recording('r1', true);
+    expect(f.calls.request).toHaveBeenCalledOnce();
+    expect(f.recording.status).toBe('failed');
+    expect(f.usage.releaseStorage).toHaveBeenCalledOnce();
+    expect(f.wake).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reservation when a known job temporarily disappears', async () => {
+    const f = startup();
+    f.recording.egressId = 'EG_one';
+    f.calls.request.mockResolvedValue([]);
+    await f.worker.recording('r1');
+    expect(f.calls.request).toHaveBeenCalledOnce();
+    expect(f.usage.releaseStorage).not.toHaveBeenCalled();
+    expect(f.wake).toHaveBeenCalledWith('r1', 2000);
+  });
+
   it('does not contact recognition when the shared AI budget is exhausted', async () => {
     const f = fixture();
     f.calls.request.mockResolvedValue({ sizeBytes: 1000, audioSeconds: 60, provider: 'yandex' });
@@ -118,7 +223,8 @@ describe('Meeting processing recovery', () => {
       },
     ];
     f.calls.request.mockImplementation(async (_room, path) => path === '/recordings/info'
-      ? { sizeBytes: 1000, audioSeconds: 60, provider: 'salute' } : completed);
+      ? { sizeBytes: 1000, audioSeconds: 60, provider: 'salute' }
+      : path === '/recordings' ? [{ id: 'EG_one', status: 1 }] : completed);
     await f.make().recording('r1');
     expect(f.recording.status).toBe('transcribing');
     expect(f.calls.request).toHaveBeenCalledWith(
