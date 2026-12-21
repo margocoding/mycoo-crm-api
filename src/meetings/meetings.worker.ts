@@ -54,7 +54,8 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
     this.queue.on('error', () =>
       this.logger.warn('Meetings queue unavailable'),
     );
-    this.worker = new Worker('meetings-processing', () => this.run(), {
+    this.worker = new Worker('meetings-processing', (job) =>
+      job.name === 'capture' ? this.recording(job.data.id as string, true) : this.run(), {
       connection: this.consumer,
       concurrency: 1,
     });
@@ -211,11 +212,30 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
       );
   }
 
-  async recording(id: string) {
+  async enqueueCapture(id: string, delay = 0) {
+    // The database scan also picks up captures if Redis is temporarily offline.
+    await this.queue?.add('capture', { id }, {
+      delay, removeOnComplete: true, removeOnFail: true,
+    }).catch(() => this.logger.warn('Meeting scan will pick up pending capture'));
+  }
+
+  private async failEmptyRecording(id: string, workspaceId: string, error: string) {
+    await this.prisma.$transaction(async tx => {
+      await this.usage.lockStorage(tx, workspaceId);
+      const updated = await tx.meetingRecording.updateMany({
+        where: { id, fileKey: null, status: { in: ['starting', 'recording', 'stopping'] } },
+        data: { status: 'failed', error },
+      });
+      if (updated.count) await this.usage.releaseStorage(tx, 'recording:' + id);
+    });
+  }
+
+  async recording(id: string, captureOnly = false) {
     const lease = new Date(Date.now() + 20 * 60_000);
     const claimed = await this.prisma.meetingRecording.updateMany({
       where: {
         id,
+        ...(captureOnly ? { status: { in: ['starting', 'stopping'] }, nextAttemptAt: { lte: new Date() } } : {}),
         OR: [
           { processingUntil: null },
           { processingUntil: { lt: new Date() } },
@@ -233,91 +253,83 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
     let speechUsageId: string | undefined;
     let speechAmount: UsageAmount | undefined;
     let dispatched = false;
+    let retryDelay = 0;
     try {
       const room = row.meeting.roomName;
       if (row.meeting.workspace?.deletedAt && row.status === 'transcribing')
         return;
-      if (row.status === 'starting' && row.meeting.status !== 'live') {
-        // A previous start response may have been lost. Stop that capture before
-        // releasing capacity, even if the meeting has ended in the meantime.
-        const existing = (await this.calls.request<CallRecording[]>(room, '/recordings'))
-          .find(entry => entry.recordingId === row.id);
-        if (!existing) {
-          await this.prisma.$transaction(async tx => {
-            await this.usage.lockStorage(tx, row.meeting.workspaceId);
-            await tx.meetingRecording.update({ where: { id }, data: { status: 'failed', error: 'Встреча закончилась до начала записи.' } });
-            await this.usage.releaseStorage(tx, 'recording:' + id);
-          });
-          return;
-        }
-        row.status = 'stopping';
-        row.egressId = existing.id;
-        await this.prisma.meetingRecording.update({ where: { id }, data: { status: 'stopping', egressId: existing.id, stopRequestedAt: new Date() } });
-      }
-      let recordings = row.fileKey
+      const recordings = row.fileKey
         ? []
         : await this.calls.request<CallRecording[]>(room, '/recordings');
-      if (row.status === 'starting') {
-        const result = await this.calls.request<CallRecording>(
-          room,
-          '/recordings',
-          'POST',
-          { recordingId: row.id },
-        );
-        await this.prisma.meetingRecording.update({
-          where: { id },
-          data: { egressId: result.id },
-        });
-        await this.prisma.meetingRecording.updateMany({
-          where: { id, status: 'starting' },
-          data: { status: result.status === 0 ? 'starting' : 'recording' },
-        });
-        row.egressId = result.id;
-        recordings = [result];
-      }
-      if (row.status === 'stopping' && !row.egressId) {
-        row.egressId =
-          recordings.find((entry) => entry.recordingId === row.id)?.id ?? null;
-        if (!row.egressId) {
-          await this.prisma.meetingRecording.update({
-            where: { id },
-            data: { status: 'failed', error: 'Запись остановлена до начала.' },
-          });
-          await this.prisma.$transaction(async tx => {
-            await this.usage.lockStorage(tx, row.meeting.workspaceId);
-            await this.usage.releaseStorage(tx, 'recording:' + id);
-          });
-          return;
+      // Recover a lost start response by segment ID. Never start a second capture
+      // when the first one has already been accepted.
+      let egress = recordings.find(entry => row.egressId
+        ? entry.id === row.egressId
+        : entry.recordingId === id);
+      const startupExpired = row.status === 'starting' &&
+        Date.now() - row.createdAt.getTime() >= 60_000;
+      const failEmpty = (message: string) =>
+        this.failEmptyRecording(id, row.meeting.workspaceId, message);
+      if (!egress && !row.egressId && !row.fileKey) {
+        if (row.status === 'stopping' || row.meeting.status !== 'live')
+          return await failEmpty('Запись остановлена до начала.');
+        if (row.status === 'starting') {
+          if (startupExpired)
+            return await failEmpty('Не удалось начать запись за минуту. Попробуйте ещё раз.');
+          const people = await this.calls.request<{ tracks: unknown[] }[]>(room, '/participants');
+          // A muted track can already be subscribed to by the room recorder.
+          if (!people.some(p => p.tracks.length > 0))
+            return await failEmpty('Нет звука и видео. Включите микрофон, камеру или демонстрацию экрана и начните запись снова.');
+          const current = await this.prisma.meetingRecording.findUniqueOrThrow({ where: { id }, select: { status: true } });
+          if (current.status !== 'starting') return;
+          egress = await this.calls.request<CallRecording>(
+            room, '/recordings', 'POST', { recordingId: id },
+          );
         }
-        await this.prisma.meetingRecording.update({
-          where: { id },
-          data: { egressId: row.egressId },
-        });
       }
-      if (row.status === 'stopping')
-        recordings = await this.calls.request<CallRecording[]>(
-          room,
-          '/recordings/stop',
-          'POST',
-          { egressId: row.egressId },
-        );
-      const egress = row.egressId
-        ? recordings.find((e) => e.id === row.egressId)
-        : recordings.find((entry) => entry.recordingId === row.id);
-      if (!egress && !row.fileKey && row.status !== 'starting')
-        throw new Error('Recording was not found');
-      if (egress && !row.egressId)
+      if (egress && !row.egressId) {
+        row.egressId = egress.id;
         await this.prisma.meetingRecording.update({
           where: { id },
           data: { egressId: egress.id },
         });
-      if (egress && [4, 5].includes(egress.status))
-        throw new Error('Запись не завершилась. Проверьте Egress и хранилище.');
+      }
+      if (row.status === 'starting' && (row.meeting.status !== 'live' ||
+        (startupExpired && egress?.status === 0))) {
+        row.status = 'stopping';
+        row.stopRequestedAt = new Date();
+        await this.prisma.meetingRecording.updateMany({
+          where: { id, status: 'starting' },
+          data: { status: 'stopping', stopRequestedAt: row.stopRequestedAt },
+        });
+      }
+      if (row.status === 'stopping' && row.egressId &&
+          (!egress || egress.status === 0 || egress.status === 1)) {
+        const stopped = await this.calls.request<CallRecording[]>(
+          room, '/recordings/stop', 'POST', { egressId: row.egressId },
+        );
+        egress = stopped.find(entry => entry.id === row.egressId);
+      }
+      if (!egress && !row.fileKey) throw new Error('Recording was not found');
+      if (egress && [4, 5].includes(egress.status)) {
+        // An aborted job can report a target filename with zero bytes.
+        if (egress.files?.some(file => Number(file.size) > 0))
+          throw new Error('Recording failed with partial output');
+        return await failEmpty(egress.status === 5
+          ? 'Запись не началась. Проверьте микрофон, камеру или демонстрацию экрана и повторите попытку.'
+          : 'Не удалось сохранить запись. Попробуйте записать новый фрагмент.');
+      }
+      if (egress?.status === 1 && row.status === 'starting') {
+        await this.prisma.meetingRecording.updateMany({
+          where: { id, status: 'starting' },
+          data: { status: 'recording' },
+        });
+      }
       const key =
         row.fileKey ||
         (egress && [3, 6].includes(egress.status) ? egress.files?.[0]?.filename : undefined);
-      if (egress?.status === 3 && !key)
-        throw new Error('Completed recording has no output file');
+      if (egress && [3, 6].includes(egress.status) && !key)
+        return await failEmpty('Запись завершилась без файла. Начните новый фрагмент.');
       if (egress?.status === 2 && row.status !== 'stopping') {
         await this.prisma.meetingRecording.updateMany({
           where: { id, status: { in: ['starting', 'recording'] } },
@@ -349,7 +361,7 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
         }
         await this.prisma.meetingRecording.update({
           where: { id },
-          data: { fileKey: key, status: 'transcribing' },
+          data: { fileKey: key, status: 'transcribing', error: null, attempts: 0 },
         });
         if (row.status !== 'transcribing' || row.meeting.workspace?.deletedAt)
           return;
@@ -400,11 +412,20 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
         if (result.text !== undefined)
           await this.queueTranscript(row.meetingId);
       }
+      if (egress && !key && (row.attempts || row.error)) {
+        await this.prisma.meetingRecording.updateMany({
+          where: { id, status: { in: ['starting', 'recording', 'stopping'] } },
+          data: { attempts: 0, error: null },
+        });
+      }
     } catch (error) {
       if (speechUsageId) await this.usage.settle(speechUsageId, null, dispatched ? 'UNKNOWN' : 'RELEASED');
       const body = error instanceof HttpException ? error.getResponse() : null;
       const quota = body && typeof body === 'object' && 'code' in body && ['USAGE_LIMIT_REACHED', 'SUBSCRIPTION_EXPIRED'].includes(String(body.code));
       const attempts = row.attempts + 1;
+      retryDelay = row.status === 'transcribing'
+        ? Math.min(15 * 60_000, 30_000 * 2 ** row.attempts)
+        : Math.min(30_000, 2_000 * 2 ** row.attempts);
       await this.prisma.meetingRecording.updateMany({
         where: { id },
         data: {
@@ -415,15 +436,18 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
         },
       });
     } finally {
-      await this.prisma.meetingRecording.updateMany({
+      const delay = retryDelay || (row.status === 'transcribing' ? 30_000 : 2_000);
+      const [current] = await this.prisma.meetingRecording.updateManyAndReturn({
         where: { id, processingUntil: lease },
         data: {
           processingUntil: null,
-          nextAttemptAt: new Date(
-            Date.now() + Math.min(15 * 60_000, 30_000 * 2 ** row.attempts),
-          ),
+          nextAttemptAt: new Date(Date.now() + delay),
         },
+        select: { status: true },
       });
+      // A stop may have arrived while a start request was in flight.
+      if (current && ['starting', 'stopping'].includes(current.status))
+        await this.enqueueCapture(id, delay);
     }
   }
 

@@ -38,6 +38,7 @@ function fixture() {
       .fn()
       .mockResolvedValue({ url: 'https://media.example.test/temporary' }),
   };
+  const worker = { enqueueCapture: vi.fn() };
   const service = new MeetingsService(
     db as never,
     {
@@ -48,6 +49,7 @@ function fixture() {
     {} as never,
     {} as never,
     usageFixture(),
+    worker as never,
   );
   vi.spyOn(service, 'access').mockResolvedValue({
     meeting,
@@ -55,7 +57,7 @@ function fixture() {
     host: true,
   } as never);
   vi.spyOn(service, 'get').mockResolvedValue({} as never);
-  return { recording, meeting, db, calls, service };
+  return { recording, meeting, db, calls, service, worker };
 }
 
 describe('Recording ownership and safe guest sharing', () => {
@@ -79,10 +81,18 @@ describe('Recording ownership and safe guest sharing', () => {
       action: 'record',
     });
     expect(f.db.meetingRecording.create).not.toHaveBeenCalled();
+    expect(f.worker.enqueueCapture).not.toHaveBeenCalled();
     await f.service.action('organizer', 'workspace', 'meeting1', {
       action: 'record',
     });
     expect(f.db.meetingRecording.create).toHaveBeenCalledOnce();
+    expect(f.worker.enqueueCapture).toHaveBeenCalledWith('next-recording');
+  });
+  it('wakes up the worker immediately when cancelling startup', async () => {
+    const f = fixture();
+    Object.assign(f.recording, { status: 'starting' });
+    await f.service.action('organizer', 'workspace', 'meeting1', { action: 'stop-record' });
+    expect(f.worker.enqueueCapture).toHaveBeenCalledWith('recording1');
   });
   it('issues one-recording expiring bearer links, stores only hashes, rotates and revokes them', async () => {
     const f = fixture();
