@@ -849,17 +849,25 @@ export class MeetingsService {
     const r = meeting.recordings.find((r) => r.id === recordingId);
     if (!r || r.status !== 'failed')
       throw new BadRequestException('Нет записи для повторной обработки.');
-    await this.prisma.meetingRecording.update({
-      where: { id: r.id },
-      data: {
-        status: r.fileKey ? 'transcribing' : 'stopping',
-        stopRequestedAt: r.fileKey ? r.stopRequestedAt : new Date(),
-        attempts: 0,
-        error: null,
-        nextAttemptAt: new Date(),
-        processingUntil: null,
-        speechTaskId: null,
-      },
+    await this.prisma.$transaction(async tx => {
+      // Resume polling a known task. Only a new submission replaces an unconfirmed hold.
+      if (!r.speechTaskId && r.speechUsageId)
+        await this.usage.settle(r.speechUsageId, null, 'RELEASED', tx);
+      const now = new Date();
+      const updated = await tx.meetingRecording.updateMany({
+        where: { id: r.id, status: 'failed', speechUsageId: r.speechUsageId, speechTaskId: r.speechTaskId,
+          OR: [{ processingUntil: null }, { processingUntil: { lt: now } }] },
+        data: {
+          status: r.fileKey ? 'transcribing' : 'stopping',
+          stopRequestedAt: r.fileKey ? r.stopRequestedAt : now,
+          attempts: 0,
+          error: null,
+          nextAttemptAt: now,
+          processingUntil: null,
+          ...(!r.speechTaskId ? { speechUsageId: null } : {}),
+        },
+      });
+      if (!updated.count) throw new ConflictException('Запись уже обрабатывается.');
     });
     return this.get(userId, workspaceId, id);
   }

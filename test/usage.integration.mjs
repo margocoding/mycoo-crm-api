@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../dist/prisma/prisma.service.js';
 import { UsageService } from '../dist/src/usage/usage.service.js';
+import { MeetingsWorker } from '../dist/src/meetings/meetings.worker.js';
+import { MeetingsService } from '../dist/src/meetings/meetings.service.js';
 import { usageMonth, zeroUsage, RUB } from '../dist/src/usage/usage.policy.js';
 
 const connection = process.env.USAGE_TEST_DATABASE_URL;
@@ -62,6 +64,46 @@ try {
       const f = await fixture(); await f.charge(amount(0, { [resource]: max }));
       await assert.rejects(usage.reserve(f.scope, amount(0, { [resource]: 1 })), limited(resource));
     }
+  });
+  await test('one charge for a long recording across a lost start, concurrent retries and polling errors', async () => {
+    const { workspace, owner } = await fixture();
+    const meeting = await db.meeting.create({ data: {
+      workspaceId: workspace.id, departmentId: workspace.departments[0].id, organizerId: owner.id,
+      roomName: randomUUID(), title: 'Test', startsAt: new Date(), duration: 90, status: 'completed',
+      recordings: { create: { fileKey: 'sample.mp4', status: 'transcribing' } },
+    }, include: { recordings: true } });
+    const id = meeting.recordings[0].id;
+    const row = () => db.meetingRecording.findUniqueOrThrow({ where: { id } });
+    let starts = 0;
+    const calls = { request: async (_, path, method, body) => {
+      if (path === '/recordings/info') return { sizeBytes: 1929611316, audioSeconds: 4918, provider: 'yandex' };
+      if (!body.taskId && ++starts === 2) return { taskId: 'job' };
+      throw new Error('504');
+    } };
+    const worker = new MeetingsWorker(db, calls, {}, {}, usage);
+    const service = new MeetingsService(db, {}, {}, calls, {}, {}, usage);
+    service.access = async () => ({ moderator: true, meeting: { ...meeting, recordings: [await row()] } });
+    service.get = row;
+    const retry = () => service.retryRecording(owner.id, workspace.id, meeting.id, id);
+    await worker.recording(id);
+    await worker.recording(id);
+    assert.equal(starts, 1);
+    assert.equal((await row()).status, 'failed');
+    const retries = await Promise.allSettled([retry(), retry()]);
+    assert.equal(retries.filter(r => r.status === 'fulfilled').length, 1);
+    await Promise.all([worker.recording(id), worker.recording(id)]);
+    assert.equal((await row()).speechTaskId, 'job');
+    await db.meetingRecording.update({ where: { id }, data: { attempts: 5 } });
+    await worker.recording(id);
+    await retry();
+    assert.equal((await row()).speechTaskId, 'job');
+    calls.request = async () => ({ text: 'Ready', taskId: 'job' });
+    await worker.recording(id);
+    assert.equal((await row()).status, 'ready');
+    const summary = await usage.summary(owner.id, workspace.id);
+    assert.equal(summary.used.audioSeconds, 4918);
+    assert.equal(summary.reserved.audioSeconds, 0);
+    assert.equal(starts, 2);
   });
   await test('speech consumes both shared money and the separate hours ceiling', async () => {
     const f = await fixture(); await f.charge(amount(139));
