@@ -215,8 +215,8 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
     const lease = new Date(Date.now() + 20 * 60_000);
     const claimed = await this.prisma.meetingRecording.updateMany({
       where: {
-        id,
         status: { in: ['starting', 'recording', 'stopping', 'transcribing'] },
+        id,
         OR: [
           { processingUntil: null },
           { processingUntil: { lt: new Date() } },
@@ -231,10 +231,10 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
         meeting: { include: { workspace: { select: { deletedAt: true } } } },
       },
     });
+    let providerFailed = false;
     let speechUsageId: string | undefined;
     let speechAmount: UsageAmount | undefined;
-    let startUnconfirmed = false;
-    let providerFailed = false;
+    let dispatched = false;
     try {
       const room = row.meeting.roomName;
       if (row.meeting.workspace?.deletedAt && row.status === 'transcribing')
@@ -362,7 +362,7 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
           if (row.speechUsageId && await this.prisma.usageEntry.findFirst({
             where: { id: row.speechUsageId, status: { not: 'RELEASED' } }, select: { id: true },
           })) {
-            startUnconfirmed = true;
+            dispatched = true;
             throw new Error('Unconfirmed recognition request');
           }
           const provider = row.uploadId ? 'salute' : info!.provider;
@@ -378,7 +378,7 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
             return reservation.id;
           });
           // Salute uploads first. Only the subsequent start can trigger a charge.
-          startUnconfirmed = provider !== 'salute' || Boolean(row.uploadId);
+          dispatched = provider !== 'salute' || Boolean(row.uploadId);
         }
         const result = await this.calls.request<{
           uploadId?: string;
@@ -415,12 +415,12 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
           });
         });
         speechUsageId = undefined;
-        startUnconfirmed = false;
+        dispatched = false;
         if (result.text !== undefined)
           await this.queueTranscript(row.meetingId);
       }
     } catch (error) {
-      if (speechUsageId) await this.usage.settle(speechUsageId, null, startUnconfirmed && !providerFailed ? 'UNKNOWN' : 'RELEASED');
+      if (speechUsageId) await this.usage.settle(speechUsageId, null, dispatched && !providerFailed ? 'UNKNOWN' : 'RELEASED');
       const body = error instanceof HttpException ? error.getResponse() : null;
       const quota = body && typeof body === 'object' && 'code' in body && ['USAGE_LIMIT_REACHED', 'SUBSCRIPTION_EXPIRED'].includes(String(body.code));
       const attempts = row.attempts + 1;
@@ -428,12 +428,12 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
         where: { id, processingUntil: lease, status: { not: 'ready' } },
         data: {
           attempts,
-          ...(quota || attempts >= 6 || startUnconfirmed || providerFailed ? { status: 'failed' } : {}),
+          ...(quota || attempts >= 6 || dispatched || providerFailed ? { status: 'failed' } : {}),
           ...(providerFailed ? { speechTaskId: null } : {}),
-          ...(speechUsageId && !startUnconfirmed ? { speechUsageId: null } : {}),
+          ...(speechUsageId && !dispatched ? { speechUsageId: null } : {}),
           error: quota && 'message' in body ? String(body.message) :
             providerFailed ? 'Запись сохранена. Не удалось распознать речь.' :
-            startUnconfirmed ? 'Запись сохранена. Запуск расшифровки не подтверждён. Повторите обработку вручную.' :
+            dispatched ? 'Запись сохранена. Запуск расшифровки не подтверждён. Повторите обработку вручную.' :
             'Не удалось обработать запись. Проверьте настройки LiveKit, хранилища и сервиса распознавания.',
         },
       });
