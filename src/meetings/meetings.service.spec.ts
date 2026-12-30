@@ -7,6 +7,7 @@ import type { TasksService } from '../tasks/tasks.service.js';
 import type { CallsClient } from './calls.client.js';
 import type { ConfigService } from '@nestjs/config';
 import type { GigachatService } from '../gigachat/gigachat.service.js';
+import { usageFixture } from '../../test/usage.fixture.js';
 
 function fixture() {
   const meeting = {
@@ -30,6 +31,8 @@ function fixture() {
     calls as unknown as CallsClient,
     {} as ConfigService,
     {} as GigachatService,
+    usageFixture(),
+    { enqueueCapture: vi.fn() } as never,
   );
   const access = vi.spyOn(service, 'access').mockResolvedValue({
     meeting,
@@ -202,6 +205,8 @@ describe('Host guest moderation', () => {
       calls as unknown as CallsClient,
       {} as ConfigService,
       {} as GigachatService,
+      usageFixture(),
+      { enqueueCapture: vi.fn() } as never,
     );
     const permissions = { meeting, host: true, moderator: true };
     vi.spyOn(service, 'access').mockImplementation(

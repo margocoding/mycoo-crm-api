@@ -12,6 +12,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { TeamService } from '../team/team.service.js';
 import { TasksService } from '../tasks/tasks.service.js';
 import { CallsClient } from './calls.client.js';
+import { MeetingsWorker } from './meetings.worker.js';
 import type {
   MeetingActionDto,
   MeetingDto,
@@ -40,6 +41,7 @@ export class MeetingsService {
     private readonly config: ConfigService,
     private readonly ai: GigachatService,
     private readonly usage: UsageService,
+    private readonly worker: MeetingsWorker,
   ) {}
 
   async access(
@@ -459,6 +461,7 @@ export class MeetingsService {
     dto: MeetingActionDto,
   ) {
     const { action, personId } = dto;
+    let captureId: string | undefined;
     const room = await this.team.transaction(workspaceId, async (tx) => {
       const {
         meeting: m,
@@ -592,9 +595,11 @@ export class MeetingsService {
         ) {
           const recording = await tx.meetingRecording.create({ data: { meetingId: id, stopAfterAt: new Date(Date.now() + 4 * 3600_000) } });
           await this.usage.reserveStorage(tx, workspaceId, 2_000_000_000, 'recording:' + recording.id, userId);
+          captureId = recording.id;
         }
       }
-      if (action === 'stop-record' || action === 'end')
+      if (action === 'stop-record' || action === 'end') {
+        captureId = m.recordings.find(r => ['starting', 'recording'].includes(r.status))?.id;
         await tx.meetingRecording.updateMany({
           where: { meetingId: id, status: { in: ['starting', 'recording'] } },
           data: {
@@ -603,8 +608,10 @@ export class MeetingsService {
             nextAttemptAt: new Date(),
           },
         });
+      }
       return m.roomName;
     });
+    if (captureId) await this.worker.enqueueCapture(captureId);
     if (['remove', 'mute', 'cohost', 'participant'].includes(action)) {
       const m = await this.prisma.meeting.findUniqueOrThrow({ where: { id } });
       await this.calls.request(room, '/participant', 'POST', {
