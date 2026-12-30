@@ -35,8 +35,13 @@ function fixture(status = 'completed') {
     durationSeconds: 60,
   };
   const db: any = {
+    usageEntry: { findFirst: vi.fn() },
     meetingRecording: {
       updateMany: vi.fn(async ({ where, data }) => {
+        if (typeof where.status === 'string' && where.status !== recording.status)
+          return { count: 0 };
+        if (where.status?.in && !where.status.in.includes(recording.status))
+          return { count: 0 };
         if (
           where.OR &&
           recording.processingUntil &&
@@ -256,5 +261,50 @@ describe('Meeting processing recovery', () => {
     f.recording.processingUntil = new Date(Date.now() + 60000);
     await f.make().recording('r1');
     expect(f.calls.request).not.toHaveBeenCalled();
+  });
+  it('does not resubmit a timed-out start on a later queue delivery', async () => {
+    const f = fixture();
+    f.calls.request.mockImplementation(async (_room, path) => {
+      if (path === '/recordings/info')
+        return { sizeBytes: 1929611316, audioSeconds: 4918, provider: 'yandex' };
+      throw new Error('504');
+    });
+    await f.make().recording('r1');
+    await f.make().recording('r1');
+    expect(f.recording.status).toBe('failed');
+    expect(f.recording.error).toContain('Запись сохранена');
+    expect(f.usage.reserve).toHaveBeenCalledTimes(1);
+    expect(f.usage.settle).toHaveBeenCalledWith('usage-reservation', null, 'UNKNOWN');
+    expect(f.calls.request.mock.calls.map(c => c[1])).toEqual(['/recordings/info', '/recordings/transcribe']);
+  });
+  it('stops instead of creating a second reservation after a worker crash', async () => {
+    const f = fixture();
+    f.recording.speechUsageId = 'previous';
+    f.db.usageEntry.findFirst.mockResolvedValue({ id: 'previous' });
+    f.calls.request.mockResolvedValue({ sizeBytes: 1000, audioSeconds: 60, provider: 'yandex' });
+    await f.make().recording('r1');
+    expect(f.recording.status).toBe('failed');
+    expect(f.usage.reserve).not.toHaveBeenCalled();
+    expect(f.calls.request).toHaveBeenCalledTimes(1);
+  });
+  it('keeps polling the accepted task across transient errors without another charge', async () => {
+    const f = fixture();
+    f.calls.request.mockResolvedValueOnce({ sizeBytes: 1000, audioSeconds: 60, provider: 'yandex' })
+      .mockResolvedValueOnce({ taskId: 'ongoing' }).mockRejectedValueOnce(new Error('504'))
+      .mockResolvedValueOnce({ taskId: 'ongoing', text: 'Текст' });
+    for (let i = 0; i < 3; i++) await f.make().recording('r1');
+    expect(f.recording.status).toBe('ready');
+    expect(f.calls.request.mock.calls[3][3].taskId).toBe('ongoing');
+    expect(f.usage.reserve).toHaveBeenCalledTimes(1);
+    expect(f.usage.settle).toHaveBeenCalledTimes(1);
+  });
+  it('allows a new manual submission after a terminal provider failure', async () => {
+    const f = fixture();
+    f.recording.speechTaskId = 'failed-task';
+    f.calls.request.mockResolvedValue({ failed: true });
+    await f.make().recording('r1');
+    expect(f.recording.status).toBe('failed');
+    expect(f.recording.speechTaskId).toBeNull();
+    expect(f.usage.reserve).not.toHaveBeenCalled();
   });
 });

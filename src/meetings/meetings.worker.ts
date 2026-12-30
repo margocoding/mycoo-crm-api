@@ -215,6 +215,7 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
     const lease = new Date(Date.now() + 20 * 60_000);
     const claimed = await this.prisma.meetingRecording.updateMany({
       where: {
+        status: { in: ['starting', 'recording', 'stopping', 'transcribing'] },
         id,
         OR: [
           { processingUntil: null },
@@ -230,6 +231,7 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
         meeting: { include: { workspace: { select: { deletedAt: true } } } },
       },
     });
+    let providerFailed = false;
     let speechUsageId: string | undefined;
     let speechAmount: UsageAmount | undefined;
     let dispatched = false;
@@ -356,15 +358,28 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
         if ((info?.sizeBytes ?? Number(row.sizeBytes)) > 2_000_000_000)
           throw new Error('Recording exceeds recognition download limit');
         if (!row.speechTaskId) {
-          if (row.speechUsageId) await this.usage.settle(row.speechUsageId, null, 'UNKNOWN');
+          // A worker can stop after sending the audio but before saving the task ID.
+          if (row.speechUsageId && await this.prisma.usageEntry.findFirst({
+            where: { id: row.speechUsageId, status: { not: 'RELEASED' } }, select: { id: true },
+          })) {
+            dispatched = true;
+            throw new Error('Unconfirmed recognition request');
+          }
           const provider = row.uploadId ? 'salute' : info!.provider;
-          speechAmount = this.usage.speechAmount(info!.audioSeconds, provider);
-          const reservation = await this.usage.reserve({ workspaceId: row.meeting.workspaceId,
-            departmentId: row.meeting.departmentId, actorId: row.meeting.organizerId, source: 'speech' }, speechAmount, provider);
-          speechUsageId = reservation.id;
-          await this.prisma.meetingRecording.update({ where: { id }, data: { speechUsageId } });
+          const amount = this.usage.speechAmount(info!.audioSeconds, provider);
+          speechAmount = amount;
+          speechUsageId = await this.prisma.$transaction(async tx => {
+            const reservation = await this.usage.reserve({ workspaceId: row.meeting.workspaceId,
+              departmentId: row.meeting.departmentId, actorId: row.meeting.organizerId, source: 'speech' }, amount, provider, tx);
+            await tx.meetingRecording.update({
+              where: { id, processingUntil: lease, speechTaskId: null },
+              data: { speechUsageId: reservation.id },
+            });
+            return reservation.id;
+          });
+          // Salute uploads first. Only the subsequent start can trigger a charge.
+          dispatched = provider !== 'salute' || Boolean(row.uploadId);
         }
-        dispatched = true;
         const result = await this.calls.request<{
           uploadId?: string;
           taskId?: string;
@@ -376,41 +391,49 @@ export class MeetingsWorker implements OnModuleInit, OnModuleDestroy {
           taskId: row.speechTaskId,
           ...(speechAmount ? { maxAudioSeconds: speechAmount.audioSeconds, expectedProvider: row.uploadId ? 'salute' : info!.provider } : {}),
         });
-        if (speechUsageId) {
-          // Salute's upload is not recognition yet. The next start request has
-          // its own reservation; a lost response never enables a free retry.
-          const accepted = Boolean(result.taskId) || typeof result.text === 'string';
-          await this.usage.settle(speechUsageId, accepted ? speechAmount! : null, accepted ? 'CONFIRMED' : 'RELEASED');
-          speechUsageId = undefined;
-        }
-        if (result.failed || result.text === '')
+        providerFailed = Boolean(result.failed || result.text === '');
+        if (providerFailed)
           throw new Error('Сервис распознавания не вернул текст записи.');
-        await this.prisma.meetingRecording.update({
-          where: { id },
-          data: {
-            uploadId: result.uploadId || row.uploadId,
-            speechTaskId: result.taskId || row.speechTaskId,
-            ...(result.text !== undefined
-              ? { transcript: result.text, status: 'ready' }
-              : {}),
-            error: null,
-            attempts: 0,
-          },
+        const accepted = Boolean(result.taskId || result.text);
+        if (!row.speechTaskId && !accepted && !result.uploadId)
+          throw new Error('Missing recognition task ID');
+        await this.prisma.$transaction(async tx => {
+          if (speechUsageId)
+            await this.usage.settle(speechUsageId, accepted ? speechAmount! : null, accepted ? 'CONFIRMED' : 'RELEASED', tx);
+          await tx.meetingRecording.update({
+            where: { id, processingUntil: lease },
+            data: {
+              uploadId: result.uploadId || row.uploadId,
+              speechTaskId: result.taskId || row.speechTaskId,
+              ...(speechUsageId && !accepted ? { speechUsageId: null } : {}),
+              ...(result.text !== undefined
+                ? { transcript: result.text, status: 'ready' }
+                : {}),
+              error: null,
+              attempts: 0,
+            },
+          });
         });
+        speechUsageId = undefined;
+        dispatched = false;
         if (result.text !== undefined)
           await this.queueTranscript(row.meetingId);
       }
     } catch (error) {
-      if (speechUsageId) await this.usage.settle(speechUsageId, null, dispatched ? 'UNKNOWN' : 'RELEASED');
+      if (speechUsageId) await this.usage.settle(speechUsageId, null, dispatched && !providerFailed ? 'UNKNOWN' : 'RELEASED');
       const body = error instanceof HttpException ? error.getResponse() : null;
       const quota = body && typeof body === 'object' && 'code' in body && ['USAGE_LIMIT_REACHED', 'SUBSCRIPTION_EXPIRED'].includes(String(body.code));
       const attempts = row.attempts + 1;
       await this.prisma.meetingRecording.updateMany({
-        where: { id },
+        where: { id, processingUntil: lease, status: { not: 'ready' } },
         data: {
           attempts,
-          ...(quota || attempts >= 6 ? { status: 'failed' } : {}),
+          ...(quota || attempts >= 6 || dispatched || providerFailed ? { status: 'failed' } : {}),
+          ...(providerFailed ? { speechTaskId: null } : {}),
+          ...(speechUsageId && !dispatched ? { speechUsageId: null } : {}),
           error: quota && 'message' in body ? String(body.message) :
+            providerFailed ? 'Запись сохранена. Не удалось распознать речь.' :
+            dispatched ? 'Запись сохранена. Запуск расшифровки не подтверждён. Повторите обработку вручную.' :
             'Не удалось обработать запись. Проверьте настройки LiveKit, хранилища и сервиса распознавания.',
         },
       });

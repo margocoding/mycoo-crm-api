@@ -58,9 +58,13 @@ export class UsageService {
       throw new ServiceUnavailableException('Не удалось определить стоимость операции.');
   }
 
-  async reserve(scope: UsageScope, amount: UsageAmount, model?: string) {
+  private inTransaction<T>(tx: Tx | undefined, fn: (client: Tx) => Promise<T>) {
+    return tx ? fn(tx) : this.prisma.$transaction(fn);
+  }
+
+  async reserve(scope: UsageScope, amount: UsageAmount, model?: string, transaction?: Tx) {
     this.validate(amount);
-    return this.prisma.$transaction(async tx => {
+    return this.inTransaction(transaction, async tx => {
       const { ownerId, window, limits } = await this.window(tx, scope.workspaceId, scope.allowBeforeTrial);
       const used = await this.total(tx, window.id);
       if (used.costMicros + amount.costMicros > limits.budgetRub * RUB) this.exceeded('aiBudget');
@@ -74,9 +78,9 @@ export class UsageService {
     });
   }
 
-  async settle(id: string, amount: UsageAmount | null, status: 'CONFIRMED' | 'UNKNOWN' | 'RELEASED' = 'CONFIRMED') {
+  async settle(id: string, amount: UsageAmount | null, status: 'CONFIRMED' | 'UNKNOWN' | 'RELEASED' = 'CONFIRMED', transaction?: Tx) {
     if (amount) this.validate(amount);
-    await this.prisma.$transaction(async tx => {
+    await this.inTransaction(transaction, async tx => {
       const entry = await tx.usageEntry.findUniqueOrThrow({ where: { id } });
       await tx.$executeRawUnsafe('SELECT pg_advisory_xact_lock(hashtext($1))', 'usage:' + entry.ownerId);
       const changed = await tx.usageEntry.updateMany({ where: { id, status: { in: ['RESERVED', 'UNKNOWN'] } }, data: {
